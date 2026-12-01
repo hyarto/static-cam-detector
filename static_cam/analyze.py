@@ -203,14 +203,13 @@ def classify(pairs: list[PairResult], cfg: Config, work_w: int) -> VideoReport:
     mean_act = float(np.mean([p.act for p in still])) if still else 0.0
 
     # ---- 机位判定 ----
-    r_m = moved_frac / cfg.moved_frac_moving
+    n_moved = sum(p.moved for p in valid)
+    r_m = moved_frac / cfg.moved_frac_moving if n_moved >= cfg.min_moved_pairs else 0.0
     r_d = drift_pct / cfg.drift_pct
     r_z = zoom_range / cfg.zoom_drift
     ratio = max(r_m, r_d, r_z)
     camera_moving = ratio >= 1.0
-    static_conf = float(np.clip(1.0 - ratio, 0.0, 1.0)) if not camera_moving else float(np.clip(1 - 1 / ratio, 0, 1) * 0 + 0.0)
-    if camera_moving:
-        static_conf = 0.0
+    static_conf = 0.0 if camera_moving else float(np.clip(1.0 - ratio, 0.0, 1.0))
 
     # ---- 运动类型 ----
     mtype = "NONE"

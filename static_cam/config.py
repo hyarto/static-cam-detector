@@ -29,10 +29,16 @@ class Config:
     static_flow_px: float = 0.30     # 格内中位位移小于该值 => 该格"静止"
     static_cell_frac: float = 0.40   # 静止格占比 >= 该值 => 本对帧机位不动
     ransac_px: float = 0.8           # 相似变换 RANSAC 内点阈值
-    moved_px: float = 0.45           # (非静止格判定下)全局平移 >= 该值才算机位动
-    moved_log_scale: float = 0.0015  # |log s| >= 该值算缩放
+    moved_px: float = 0.40           # (非静止格判定下)全局平移 >= 该值才算机位动
+    moved_min_tracks: int = 40       # 小位移的"机位动"结论至少需要这么多有效跟踪点
+    moved_weak_px: float = 1.0       # 位移小于此值视为"小位移"
+    moved_log_scale: float = 0.004   # |log s| >= 该值算缩放
     cut_valid_frac: float = 0.25     # 有效跟踪占比低于此值且画面差异大 => 镜头切换
     cut_mad: float = 18.0            # 平均绝对差(0-255)
+    cut_static_frac: float = 0.10    # 且 (LK静止 ∪ NCC静止) 格占比低于此值才算镜头切换
+    ncc_static: float = 0.95         # LK 失效的格子: 零位移 NCC 高于此值视为静止
+    anchor_match_frac: float = 0.30  # 切镜候选之后, 与切镜前稳定帧吻合的格子占比 >= 此值 => 实为遮挡
+    ncc_min_std: float = 5.0         # 格内灰度标准差低于此值(无纹理)不参与 NCC 判断
 
     # ---- 前景活动 ----
     act_pix_thr: int = 12            # 像素差阈值(模糊后)
@@ -41,6 +47,7 @@ class Config:
 
     # ---- 视频级判定 ----
     moved_frac_moving: float = 0.12  # 机位运动对帧占比 >= 12% => 机位在动
+    min_moved_pairs: int = 3         # 至少 3 对帧确认机位动, 才按占比判定
     drift_pct: float = 1.2           # 累积轨迹范围 >= 画面宽度 1.2% => 缓慢漂移/平移
     zoom_drift: float = 0.015        # 累积 |log scale| 范围
     window_s: float = 10.0           # 窗口级结果的窗口长度

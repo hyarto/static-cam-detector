@@ -57,6 +57,8 @@ class PairEstimator:
         self.prev: np.ndarray | None = None
         self.prev_blur: np.ndarray | None = None
         self.sc = w / 320.0
+        self.anchor: np.ndarray | None = None
+        self.pending: list[PairResult] = []
 
     # ------------------------------------------------------------------
     def _detect(self, gray: np.ndarray):
@@ -80,8 +82,42 @@ class PairEstimator:
         return np.concatenate(pts).astype(np.float32), np.concatenate(cid)
 
     # ------------------------------------------------------------------
+    def _match_anchor(self, blur: np.ndarray) -> float:
+        """当前帧与"最近稳定帧"零位移 NCC 一致的格子占比(只统计有纹理的格子)。"""
+        if self.anchor is None:
+            return 0.0
+        n = good = 0
+        for x0, y0, x1, y1 in self.cells:
+            pc, cc = self.anchor[y0:y1, x0:x1], blur[y0:y1, x0:x1]
+            if pc.std() < self.cfg.ncc_min_std or cc.std() < self.cfg.ncc_min_std:
+                continue
+            n += 1
+            good += float(cv2.matchTemplate(cc, pc, cv2.TM_CCOEFF_NORMED)[0, 0]) > 0.9
+        return good / n if n else 0.0
+
     def update(self, gray: np.ndarray, t: float) -> PairResult | None:
-        """输入新的采样帧(灰度, 工作分辨率), 返回与上一采样帧之间的结果。第一帧返回 None。"""
+        """输入新的采样帧(灰度, 工作分辨率), 返回与上一采样帧之间的结果。第一帧返回 None。
+
+        镜头切换 vs 大面积遮挡: 切换候选(CUT)先挂起; 若之后的帧与切换前的稳定帧
+        (anchor)大部分格子仍然吻合, 说明只是前景遮挡 -> 改判为"无法判定"(FEW)。
+        """
+        r = self._pair(gray, t)
+        if r is None:
+            return None
+        blur = self.prev_blur
+        if r.status == CUT:
+            self.pending.append(r)
+            return r
+        if self.pending:
+            if self._match_anchor(blur) >= self.cfg.anchor_match_frac:
+                for p in self.pending:
+                    p.status, p.moved = FEW, False
+            self.pending = []
+        if r.status == OK and not r.moved and r.static_frac >= 0.5:
+            self.anchor = blur
+        return r
+
+    def _pair(self, gray: np.ndarray, t: float) -> PairResult | None:
         cfg = self.cfg
         blur = cv2.GaussianBlur(gray, (5, 5), 0)
         prev, prev_blur = self.prev, self.prev_blur
@@ -106,36 +142,49 @@ class PairEstimator:
         n_valid = int(ok.sum())
         valid_frac = n_valid / n_det
 
-        if valid_frac < cfg.cut_valid_frac and mad > cfg.cut_mad:
-            return PairResult(t, CUT, True, n_valid=n_valid, act=act, mad=mad)
-        if n_valid < cfg.min_tracks:
-            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
-
         a, b, c = pts0[ok], p1[ok], cid[ok]
         flow = b - a
         mag = np.hypot(flow[:, 0], flow[:, 1])
 
         # ---- 网格鲁棒统计: 静止格占比 ----
         ncell = len(self.cells)
-        cnt = np.bincount(c, minlength=ncell)
-        valid_cells = np.flatnonzero(cnt >= 3)
-        if len(valid_cells) < cfg.min_cells:
-            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
+        cnt = np.bincount(c, minlength=ncell) if n_valid else np.zeros(ncell, int)
         sthr = cfg.scaled(cfg.static_flow_px)
-        static_cells = []
-        for k in valid_cells:
-            if np.median(mag[c == k]) < sthr:
-                static_cells.append(k)
-        static_frac = len(static_cells) / len(valid_cells)
+        static_cells, n_eval = [], 0
+        lk_static = []
+        for k in range(ncell):
+            if cnt[k] >= 3:
+                n_eval += 1
+                if np.median(mag[c == k]) < sthr:
+                    static_cells.append(k)
+                    lk_static.append(k)
+            else:
+                # LK 在该格失效(大面积前景遮挡/闪烁/切镜): 用零位移 NCC 作补充证据
+                x0, y0, x1, y1 = self.cells[k]
+                pc = prev_blur[y0:y1, x0:x1]
+                cc = blur[y0:y1, x0:x1]
+                if pc.std() < cfg.ncc_min_std or cc.std() < cfg.ncc_min_std:
+                    continue
+                n_eval += 1
+                if float(cv2.matchTemplate(cc, pc, cv2.TM_CCOEFF_NORMED)[0, 0]) > cfg.ncc_static:
+                    static_cells.append(k)
+        static_frac = len(static_cells) / n_eval if n_eval else 0.0
+
+        if valid_frac < cfg.cut_valid_frac and mad > cfg.cut_mad and static_frac < cfg.cut_static_frac:
+            return PairResult(t, CUT, True, n_valid=n_valid, act=act, mad=mad)
+        if n_eval < cfg.min_cells:
+            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
 
         if static_frac >= cfg.static_cell_frac:
-            # 机位不动: 只用静止格内的点估计残余微小位移 (用于累积轨迹/抖动统计)
-            sel = np.isin(c, static_cells)
-            med = np.median(flow[sel], axis=0)
+            # 机位不动: 只用 LK 静止格内的点估计残余微小位移 (用于累积轨迹/抖动统计)
+            sel = np.isin(c, lk_static) if lk_static else np.zeros(len(c), bool)
+            med = np.median(flow[sel], axis=0) if sel.any() else np.zeros(2)
             return PairResult(
                 t, OK, False, float(med[0]), float(med[1]), 0.0, 0.0,
                 static_frac, n_valid, 1.0, act, mad,
             )
+        if n_valid < cfg.min_tracks:
+            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
 
         # ---- 机位在动: 相似变换 ----
         ac, bc = a - self.center, b - self.center
@@ -157,5 +206,8 @@ class PairEstimator:
             or abs(ls) >= cfg.moved_log_scale
             or abs(rot) * (self.w / 2) >= cfg.scaled(cfg.moved_px)
         )
+        if moved and n_valid < cfg.moved_min_tracks and shift < cfg.scaled(cfg.moved_weak_px):
+            # 证据不足(跟踪点太少 + 位移很小, 常见于大面积前景遮挡): 视为无法判定
+            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
         status = OK if inl_ratio >= 0.35 else CHAOTIC
         return PairResult(t, status, moved, tx, ty, ls, rot, static_frac, n_valid, inl_ratio, act, mad)
