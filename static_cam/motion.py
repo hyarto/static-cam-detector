@@ -1,0 +1,161 @@
+"""相邻采样帧之间的机位运动估计 (稀疏 LK 光流 + 网格鲁棒统计 + RANSAC 相似变换)。
+
+思路:
+  1. 在上一帧按 4x4 网格各取若干 Shi-Tomasi 角点 (均匀分布, 避免都落在运动目标上)
+  2. 金字塔 LK 前向 + 后向跟踪, 用前后向误差剔除不可靠点
+  3. 机位不动的判据: "位移≈0 的格子占比"。机位固定时, 即便有人/车在动,
+     背景格子仍几乎零位移; 机位在动时则整幅画面所有格子都有位移。
+     (对角落水印/台标/黑边也鲁棒: 它们只占极少格子)
+  4. 机位在动时, 用 RANSAC 相似变换(平移+旋转+缩放, 以画面中心为原点) 描述运动类型
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from .config import Config
+
+OK, FEW, CUT, CHAOTIC = "ok", "few", "cut", "chaotic"
+
+
+@dataclass
+class PairResult:
+    t: float                # 当前帧时间戳(秒)
+    status: str             # ok / few / cut / chaotic
+    moved: bool             # 机位是否移动
+    tx: float = 0.0         # 以工作分辨率像素计, 画面中心位移
+    ty: float = 0.0
+    ls: float = 0.0         # log(scale)
+    rot: float = 0.0        # 弧度
+    static_frac: float = 0.0
+    n_valid: int = 0
+    inlier_ratio: float = 0.0
+    act: float = 0.0        # 变化像素占比
+    mad: float = 0.0        # 平均绝对差
+
+
+class PairEstimator:
+    def __init__(self, cfg: Config, shape_hw: tuple[int, int]):
+        self.cfg = cfg
+        h, w = shape_hw
+        self.h, self.w = h, w
+        self.center = np.array([w / 2.0, h / 2.0], np.float32)
+        gx, gy = cfg.grid
+        self.cells = []
+        for j in range(gy):
+            for i in range(gx):
+                x0, x1 = i * w // gx, (i + 1) * w // gx
+                y0, y1 = j * h // gy, (j + 1) * h // gy
+                self.cells.append((x0, y0, x1, y1))
+        self.lk = dict(
+            winSize=(cfg.lk_win, cfg.lk_win),
+            maxLevel=cfg.lk_levels,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
+        )
+        self.prev: np.ndarray | None = None
+        self.prev_blur: np.ndarray | None = None
+        self.sc = w / 320.0
+
+    # ------------------------------------------------------------------
+    def _detect(self, gray: np.ndarray):
+        pts, cid = [], []
+        # 边界留 6px 避免角点贴边 LK 失败
+        m = 6
+        for k, (x0, y0, x1, y1) in enumerate(self.cells):
+            x0m, y0m = max(x0, m), max(y0, m)
+            x1m, y1m = min(x1, self.w - m), min(y1, self.h - m)
+            roi = gray[y0m:y1m, x0m:x1m]
+            c = cv2.goodFeaturesToTrack(
+                roi, self.cfg.pts_per_cell, 0.02, max(4, int(6 * self.sc)), blockSize=5
+            )
+            if c is None:
+                continue
+            c = c.reshape(-1, 2) + np.array([x0m, y0m], np.float32)
+            pts.append(c)
+            cid.append(np.full(len(c), k, np.int32))
+        if not pts:
+            return None, None
+        return np.concatenate(pts).astype(np.float32), np.concatenate(cid)
+
+    # ------------------------------------------------------------------
+    def update(self, gray: np.ndarray, t: float) -> PairResult | None:
+        """输入新的采样帧(灰度, 工作分辨率), 返回与上一采样帧之间的结果。第一帧返回 None。"""
+        cfg = self.cfg
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        prev, prev_blur = self.prev, self.prev_blur
+        self.prev, self.prev_blur = gray, blur
+        if prev is None:
+            return None
+
+        # ---- 前景活动 / 整体差异 (与机位运动解耦, 开销很小) ----
+        diff = cv2.absdiff(blur, prev_blur)
+        act = cv2.countNonZero(diff > cfg.act_pix_thr) / diff.size
+        mad = float(cv2.mean(diff)[0])
+
+        pts0, cid = self._detect(prev)
+        n_det = 0 if pts0 is None else len(pts0)
+        if n_det < cfg.min_tracks:
+            return PairResult(t, FEW, False, n_valid=0, act=act, mad=mad)
+
+        p1, st1, _ = cv2.calcOpticalFlowPyrLK(prev, gray, pts0, None, **self.lk)
+        p0b, st2, _ = cv2.calcOpticalFlowPyrLK(gray, prev, p1, None, **self.lk)
+        fb = np.linalg.norm(p0b - pts0, axis=1)
+        ok = (st1[:, 0] == 1) & (st2[:, 0] == 1) & (fb < cfg.scaled(cfg.fb_err_px))
+        n_valid = int(ok.sum())
+        valid_frac = n_valid / n_det
+
+        if valid_frac < cfg.cut_valid_frac and mad > cfg.cut_mad:
+            return PairResult(t, CUT, True, n_valid=n_valid, act=act, mad=mad)
+        if n_valid < cfg.min_tracks:
+            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
+
+        a, b, c = pts0[ok], p1[ok], cid[ok]
+        flow = b - a
+        mag = np.hypot(flow[:, 0], flow[:, 1])
+
+        # ---- 网格鲁棒统计: 静止格占比 ----
+        ncell = len(self.cells)
+        cnt = np.bincount(c, minlength=ncell)
+        valid_cells = np.flatnonzero(cnt >= 3)
+        if len(valid_cells) < cfg.min_cells:
+            return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
+        sthr = cfg.scaled(cfg.static_flow_px)
+        static_cells = []
+        for k in valid_cells:
+            if np.median(mag[c == k]) < sthr:
+                static_cells.append(k)
+        static_frac = len(static_cells) / len(valid_cells)
+
+        if static_frac >= cfg.static_cell_frac:
+            # 机位不动: 只用静止格内的点估计残余微小位移 (用于累积轨迹/抖动统计)
+            sel = np.isin(c, static_cells)
+            med = np.median(flow[sel], axis=0)
+            return PairResult(
+                t, OK, False, float(med[0]), float(med[1]), 0.0, 0.0,
+                static_frac, n_valid, 1.0, act, mad,
+            )
+
+        # ---- 机位在动: 相似变换 ----
+        ac, bc = a - self.center, b - self.center
+        M, inl = cv2.estimateAffinePartial2D(
+            ac, bc, method=cv2.RANSAC,
+            ransacReprojThreshold=cfg.scaled(cfg.ransac_px), maxIters=300, confidence=0.99,
+        )
+        if M is None:
+            return PairResult(t, CHAOTIC, True, static_frac=static_frac, n_valid=n_valid, act=act, mad=mad)
+        inl_ratio = float(inl.mean())
+        s = float(np.hypot(M[0, 0], M[1, 0]))
+        ls = float(np.log(max(s, 1e-6)))
+        rot = float(np.arctan2(M[1, 0], M[0, 0]))
+        tx, ty = float(M[0, 2]), float(M[1, 2])
+        shift = float(np.hypot(tx, ty))
+        # RANSAC 结果几乎为零(例如全局弱抖动被噪声主导): 不算机位运动
+        moved = (
+            shift >= cfg.scaled(cfg.moved_px)
+            or abs(ls) >= cfg.moved_log_scale
+            or abs(rot) * (self.w / 2) >= cfg.scaled(cfg.moved_px)
+        )
+        status = OK if inl_ratio >= 0.35 else CHAOTIC
+        return PairResult(t, status, moved, tx, ty, ls, rot, static_frac, n_valid, inl_ratio, act, mad)
