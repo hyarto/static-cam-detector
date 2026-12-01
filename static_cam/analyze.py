@@ -165,10 +165,16 @@ def analyze_video(path: str, cfg: Config | None = None, keep_pairs: bool = False
 
 
 # ----------------------------------------------------------------------
+def _traj_ok(p: PairResult) -> bool:
+    """哪些对帧的运动估计可信, 可累积进轨迹。机位判为在动但内点率低(多半是前景物体
+    主导了 RANSAC, 如手/人突然入画)的对帧不可信 -- 否则单次遮挡就能累积出虚假的缩放/漂移。"""
+    return p.status == OK and (not p.moved or p.inlier_ratio >= 0.5)
+
+
 def _trajectory(pairs: list[PairResult]):
-    tx = np.array([p.tx if p.status in (OK, CHAOTIC) else 0.0 for p in pairs])
-    ty = np.array([p.ty if p.status in (OK, CHAOTIC) else 0.0 for p in pairs])
-    ls = np.array([p.ls if p.status in (OK, CHAOTIC) else 0.0 for p in pairs])
+    tx = np.array([p.tx if _traj_ok(p) else 0.0 for p in pairs])
+    ty = np.array([p.ty if _traj_ok(p) else 0.0 for p in pairs])
+    ls = np.array([p.ls if _traj_ok(p) else 0.0 for p in pairs])
     return np.cumsum(tx), np.cumsum(ty), np.cumsum(ls)
 
 

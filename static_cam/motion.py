@@ -49,6 +49,9 @@ class PairEstimator:
                 x0, x1 = i * w // gx, (i + 1) * w // gx
                 y0, y1 = j * h // gy, (j + 1) * h // gy
                 self.cells.append((x0, y0, x1, y1))
+        # 锚点比对用更细的 8x8 网格: 部分遮挡时比例分辨率更高 (4x4 时一格就是 6%)
+        self.acells = [(i * w // 8, j * h // 8, (i + 1) * w // 8, (j + 1) * h // 8)
+                       for j in range(8) for i in range(8)]
         self.lk = dict(
             winSize=(cfg.lk_win, cfg.lk_win),
             maxLevel=cfg.lk_levels,
@@ -59,6 +62,8 @@ class PairEstimator:
         self.sc = w / 320.0
         self.anchor: np.ndarray | None = None
         self.pending: list[PairResult] = []
+        self.pending_age = 0
+        self.settle = 0
 
     # ------------------------------------------------------------------
     def _detect(self, gray: np.ndarray):
@@ -87,7 +92,7 @@ class PairEstimator:
         if self.anchor is None:
             return 0.0
         n = good = 0
-        for x0, y0, x1, y1 in self.cells:
+        for x0, y0, x1, y1 in self.acells:
             pc, cc = self.anchor[y0:y1, x0:x1], blur[y0:y1, x0:x1]
             if pc.std() < self.cfg.ncc_min_std or cc.std() < self.cfg.ncc_min_std:
                 continue
@@ -98,22 +103,40 @@ class PairEstimator:
     def update(self, gray: np.ndarray, t: float) -> PairResult | None:
         """输入新的采样帧(灰度, 工作分辨率), 返回与上一采样帧之间的结果。第一帧返回 None。
 
-        镜头切换 vs 大面积遮挡: 切换候选(CUT)先挂起; 若之后的帧与切换前的稳定帧
-        (anchor)大部分格子仍然吻合, 说明只是前景遮挡 -> 改判为"无法判定"(FEW)。
+        镜头切换 / 大面积遮挡 / 遮挡物滑入滑出 都会产生"整幅画面剧烈变化"的对帧 (称为可疑对帧):
+          * CUT 候选; 或 "判为机位在动 + 差异很大 + 内点率低" (大块前景整体平移, 被当成机位平移)。
+        可疑对帧先挂起, 同时锚点帧(可疑事件前最后一个稳定帧)冻结。之后:
+          * 某个\"机位未动\"的帧与锚点大部分格子重新吻合 => 只是前景遮挡, 挂起的对帧改判 FEW
+            (不计入机位运动, 也不进入轨迹);
+          * 新画面稳定 >= anchor_settle_s 且与锚点几乎无重合, 或挂起超过 anchor_hold_s
+            => 确认为真实变化(切镜/机位被挪动), 锚点换成新画面。
         """
+        cfg = self.cfg
         r = self._pair(gray, t)
-        if r is None:
-            return None
         blur = self.prev_blur
-        if r.status == CUT:
+        if r is None:
+            self.anchor = blur  # 第一帧先当锚点
+            return None
+        stable = r.status == OK and not r.moved and r.static_frac >= 0.5
+        suspect = r.status == CUT or (
+            r.status in (OK, CHAOTIC) and r.moved and r.mad > cfg.cut_mad and r.inlier_ratio < 0.8)
+        if suspect:
             self.pending.append(r)
+            self.settle = 0
             return r
         if self.pending:
-            if self._match_anchor(blur) >= self.cfg.anchor_match_frac:
+            self.pending_age += 1
+            self.settle = self.settle + 1 if stable else 0
+            m = self._match_anchor(blur) if (not r.moved or self.settle) else 0.0
+            if m >= cfg.anchor_match_frac and not r.moved:
                 for p in self.pending:
                     p.status, p.moved = FEW, False
-            self.pending = []
-        if r.status == OK and not r.moved and r.static_frac >= 0.5:
+                self.pending, self.pending_age, self.settle = [], 0, 0
+            elif ((self.settle >= cfg.anchor_settle_s * cfg.sample_fps and m < cfg.anchor_gone_frac)
+                  or self.pending_age >= cfg.anchor_hold_s * cfg.sample_fps):
+                self.pending, self.pending_age, self.settle = [], 0, 0  # 确认为真实变化
+                self.anchor = blur
+        elif stable:
             self.anchor = blur
         return r
 

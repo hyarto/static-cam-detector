@@ -24,12 +24,15 @@ def cases():
     if os.path.exists(lp):
         for k, v in json.load(open(lp)).items():
             out.append((f"data/synth/{k}", v, "synth"))
-    for f in sorted(glob.glob("data/real/static/*")):
-        if "highway_1080p" in f or "highway_720p" in f:
-            continue  # 同一内容的缩放版, 仅用于吞吐
-        out.append((f, "STATIC_WITH_MOTION", "real"))
-    for f in sorted(glob.glob("data/real/moving/*")):
-        out.append((f, "NOT_STATIC", "real"))
+    lp = "scripts/real_labels.json"
+    if os.path.exists(lp):  # 真实素材 (scripts/fetch_real.sh 下载); S/M/A 见 json 说明
+        for k, v in json.load(open(lp)).items():
+            f = f"data/raw/{k}"
+            if k.startswith("_") or not os.path.exists(f):
+                continue
+            out.append((f, {"S": "STATIC_WITH_MOTION", "M": "NOT_STATIC", "A": "AMBIGUOUS"}[v], "real"))
+    if os.path.exists("data/src/vtest.avi"):
+        out.append(("data/src/vtest.avi", "STATIC_WITH_MOTION", "real"))
     return out
 
 
@@ -45,10 +48,14 @@ def main():
     for path, exp, kind in cases():
         r = analyze_video(path, cfg)
         exp_static = exp in STATIC_LABELS
+        m = r.metrics
+        if exp == "AMBIGUOUS":  # 不计分, 只展示
+            print(f"{os.path.basename(path)[:32]:32s} {exp:20s} {r.label:20s} {r.camera_motion_type:15s} "
+                  f"{100*m['moved_frac']:6.1f} {m['drift_pct']:7.2f} {m['zoom_range']:6.3f} --- {r.timing['wall_s']:5.1f}")
+            continue
         b = r.is_static_camera == exp_static
         e = (r.label == exp) or (exp == "NOT_STATIC" and not r.is_static_camera)
         n += 1; ok_bin += b; ok_exact += e
-        m = r.metrics
         print(f"{os.path.basename(path)[:32]:32s} {exp:20s} {r.label:20s} {r.camera_motion_type:15s} "
               f"{100*m['moved_frac']:6.1f} {m['drift_pct']:7.2f} {m['zoom_range']:6.3f} {'OK ' if b else 'BAD'} {r.timing['wall_s']:5.1f}")
         rows.append(dict(path=path, expect=exp, kind=kind, report=r.to_dict()))

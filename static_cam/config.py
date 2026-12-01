@@ -38,6 +38,9 @@ class Config:
     cut_static_frac: float = 0.10    # 且 (LK静止 ∪ NCC静止) 格占比低于此值才算镜头切换
     ncc_static: float = 0.95         # LK 失效的格子: 零位移 NCC 高于此值视为静止
     anchor_match_frac: float = 0.30  # 切镜候选之后, 与切镜前稳定帧吻合的格子占比 >= 此值 => 实为遮挡
+    anchor_hold_s: float = 10.0      # 切镜候选挂起上限(秒): 之后仍不回到锚点画面 => 确认切镜
+    anchor_settle_s: float = 2.0     # 新画面稳定这么久且与锚点无重合 => 确认切镜
+    anchor_gone_frac: float = 0.07   # 与锚点吻合格子占比低于此值 = "旧画面已完全消失"
     ncc_min_std: float = 5.0         # 格内灰度标准差低于此值(无纹理)不参与 NCC 判断
 
     # ---- 前景活动 ----

@@ -56,7 +56,25 @@ def affine(sx, tx, ty, rot_deg=0.0):
     return M
 
 
+def load_other():
+    """另一段无关视频, 用作\"切到别的镜头\"和\"遮挡物纹理\"。"""
+    cap = cv2.VideoCapture("data/src/Megamind.avi")
+    fr = []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        fr.append(cv2.resize(f, (W, H)))
+    return fr
+
+
+OTHER = OCC = None
+
+
 def variants(n, fps):
+    global OTHER, OCC
+    OTHER = load_other()
+    OCC = np.hstack([OTHER[40], OTHER[41]])
     t = np.arange(n) / fps
     z = np.zeros(n)
     v = {}
@@ -87,6 +105,49 @@ def variants(n, fps):
     v["slow_drift"] = dict(M=lambda i: affine(1, min(dr[i], 60) - 0, 0), label="CAMERA_MOVING")
     v["scene_cuts"] = dict(M=lambda i: affine(1, 0, 0), label="SCENE_CUTS",
                            post=lambda f, i: f[:, ::-1].copy() if (i // 80) % 2 else f)
+    # ---------- 压力用例 (遮挡 / 曝光 / 噪声 / 叠加层 / 快速切镜) ----------
+    def occluder(i0, i1, mode):
+        """纹理块遮挡画面: sweep=从左扫到右穿过; stay=滑入后停留再滑出。覆盖约 75% 宽度。"""
+        def post(f, i):
+            if not (i0 <= i < i1):
+                return f
+            u = (i - i0) / (i1 - i0)
+            ow = int(W * 0.75)
+            if mode == "sweep":
+                x = int(-ow + (W + ow) * u)
+            else:
+                x = int(-ow + ow * np.clip(u / 0.15, 0, 1) + (W * 0.9) * np.clip((u - 0.85) / 0.15, 0, 1))
+            x0, x1 = max(0, x), min(W, x + ow)
+            if x1 > x0:
+                f = f.copy()
+                f[:, x0:x1] = OCC[:, (x0 - x) % (W - 1):(x0 - x) % (W - 1) + (x1 - x0)] if (x0 - x) % (W - 1) + (x1 - x0) <= OCC.shape[1] else OCC[:, :x1 - x0]
+            return f
+        return post
+    def chain(*fs):
+        def post(f, i):
+            for g in fs:
+                f = g(f, i)
+            return f
+        return post
+    v["static_occluder_sweep"] = dict(M=lambda i: affine(1, 0, 0), label="STATIC_WITH_MOTION",
+                                      post=chain(occluder(100, 130, "sweep"), occluder(400, 430, "sweep")))
+    v["static_occluder_stay"] = dict(M=lambda i: affine(1, 0, 0), label="STATIC_WITH_MOTION",
+                                     post=occluder(200, 290, "stay"))
+    v["static_night_noise"] = dict(
+        M=lambda i: affine(1, 0, 0), label="STATIC_WITH_MOTION",
+        post=lambda f, i: np.clip(f.astype(np.float32) * 0.35 + rng.normal(0, 9, f.shape), 0, 255).astype(np.uint8))
+    def overlay(f, i):
+        f = f.copy()
+        cv2.putText(f, f"2024-05-01 12:{i // 600:02d}:{(i // 10) % 60:02d}", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.rectangle(f, (W - 90, H - 40), (W - 10, H - 10), (0, 0, 255), -1)
+        return f
+    v["static_overlay_clock"] = dict(M=lambda i: affine(1, 0, 0), label="STATIC_WITH_MOTION", post=overlay)
+    v["static_exposure_jump"] = dict(
+        M=lambda i: affine(1, 0, 0), label="STATIC_WITH_MOTION",
+        post=lambda f, i: np.clip(f.astype(np.float32) * (1.6 if 300 <= i < 500 else 1.0) + (40 if 300 <= i < 500 else 0), 0, 255).astype(np.uint8))
+    v["scene_cuts_fast"] = dict(
+        M=lambda i: affine(1, 0, 0), label="SCENE_CUTS",
+        post=lambda f, i: (f, f[:, ::-1].copy(), OTHER[(i * 3) % len(OTHER)])[(i // 25) % 3])
     v["static_1px_wind_sway"] = dict(  # 微弱高频晃动 (<=0.5px@640): 应仍算固定机位
         M=lambda i: affine(1, 0.4 * np.sin(i / 3.0), 0.4 * np.cos(i / 4.0)), label="STATIC_WITH_MOTION")
     return v
