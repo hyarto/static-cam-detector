@@ -1,0 +1,4 @@
+opencv-python-headless>=4.8
+numpy>=1.24
+# 仅用于生成测试数据 (scripts/make_testset.py) 时需要 ffmpeg, 这里借用 imageio-ffmpeg 自带的二进制
+imageio-ffmpeg>=0.4.9
