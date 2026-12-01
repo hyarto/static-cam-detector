@@ -52,6 +52,7 @@ class Config:
     moved_frac_moving: float = 0.12  # 机位运动对帧占比 >= 12% => 机位在动
     min_moved_pairs: int = 3         # 至少 3 对帧确认机位动, 才按占比判定
     drift_pct: float = 1.2           # 累积轨迹范围 >= 画面宽度 1.2% => 缓慢漂移/平移
+    drift_window_s: float = 120.0    # 漂移/缩放只在该时间窗内度量 (抑制长视频里微小偏置的累积)
     zoom_drift: float = 0.015        # 累积 |log scale| 范围
     window_s: float = 10.0           # 窗口级结果的窗口长度
     min_valid_frac: float = 0.35     # 可判定对帧占比低于此值 => UNDETERMINED

@@ -182,6 +182,22 @@ def _range(a: np.ndarray) -> float:
     return float(a.max() - a.min()) if len(a) else 0.0
 
 
+def _win_range(a: np.ndarray, win: int) -> float:
+    """长度 win 的滑动窗口内 (max-min) 的最大值。
+
+    长视频里逐对帧估计的微小偏置会随时间累积成\"虚假漂移\"(随机游走/系统偏差),
+    所以漂移/缩放只在一个有限时间窗内度量, 而不是整段视频的总范围。"""
+    n = len(a)
+    if n <= win:
+        return _range(a)
+    stride = max(1, win // 4)
+    best = 0.0
+    for i in list(range(0, n - win + 1, stride)) + [n - win]:
+        seg = a[i:i + win]
+        best = max(best, float(seg.max() - seg.min()))
+    return best
+
+
 def classify(pairs: list[PairResult], cfg: Config, work_w: int) -> VideoReport:
     n = len(pairs)
     W = float(work_w)
@@ -193,8 +209,9 @@ def classify(pairs: list[PairResult], cfg: Config, work_w: int) -> VideoReport:
     cx, cy, cl = _trajectory(pairs)
     # 轨迹范围: 用 [0, 轨迹] 一起算, 即包含起点
     cx0, cy0, cl0 = (np.concatenate([[0.0], a]) for a in (cx, cy, cl))
-    drift_pct = 100.0 * max(_range(cx0), _range(cy0)) / W
-    zoom_range = _range(cl0)
+    win = max(8, int(cfg.drift_window_s * cfg.sample_fps))
+    drift_pct = 100.0 * max(_win_range(cx0, win), _win_range(cy0, win)) / W
+    zoom_range = _win_range(cl0, win)
 
     shifts = np.array([np.hypot(p.tx, p.ty) for p in valid]) if valid else np.zeros(1)
     jitter_rms_pct = 100.0 * float(np.sqrt(np.mean(shifts ** 2))) / W

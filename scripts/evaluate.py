@@ -24,6 +24,10 @@ def cases():
     if os.path.exists(lp):
         for k, v in json.load(open(lp)).items():
             out.append((f"data/synth/{k}", v, "synth"))
+    lp2 = "data/synth2/labels.json"
+    if os.path.exists(lp2):
+        for k, v in json.load(open(lp2)).items():
+            out.append((f"data/synth2/{k}", v, "synth2"))
     lp = "scripts/real_labels.json"
     if os.path.exists(lp):  # 真实素材 (scripts/fetch_real.sh 下载); S/M/A 见 json 说明
         for k, v in json.load(open(lp)).items():
