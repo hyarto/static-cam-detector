@@ -178,11 +178,20 @@ class PairEstimator:
         if static_frac >= cfg.static_cell_frac:
             # 机位不动: 只用 LK 静止格内的点估计残余微小位移 (用于累积轨迹/抖动统计)
             sel = np.isin(c, lk_static) if lk_static else np.zeros(len(c), bool)
-            med = np.median(flow[sel], axis=0) if sel.any() else np.zeros(2)
-            return PairResult(
-                t, OK, False, float(med[0]), float(med[1]), 0.0, 0.0,
-                static_frac, n_valid, 1.0, act, mad,
-            )
+            tx = ty = ls = rot = 0.0
+            if sel.sum() >= 8:
+                # 在静止格的点上拟合相似变换: 能捕捉每对帧都低于阈值的缓慢缩放/旋转/平移,
+                # 这些微小量会累积到轨迹中 (慢速变焦/漂移检测)
+                M, _ = cv2.estimateAffinePartial2D(
+                    a[sel] - self.center, b[sel] - self.center, method=cv2.RANSAC,
+                    ransacReprojThreshold=cfg.scaled(0.5), maxIters=100, confidence=0.99)
+                if M is not None:
+                    ls = float(np.log(max(float(np.hypot(M[0, 0], M[1, 0])), 1e-6)))
+                    rot = float(np.arctan2(M[1, 0], M[0, 0]))
+                    tx, ty = float(M[0, 2]), float(M[1, 2])
+            elif sel.any():
+                tx, ty = (float(v) for v in np.median(flow[sel], axis=0))
+            return PairResult(t, OK, False, tx, ty, ls, rot, static_frac, n_valid, 1.0, act, mad)
         if n_valid < cfg.min_tracks:
             return PairResult(t, FEW, False, n_valid=n_valid, act=act, mad=mad)
 
